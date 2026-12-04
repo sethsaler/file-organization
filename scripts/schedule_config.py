@@ -713,9 +713,9 @@ def run_enabled_folders(
     """Run all runnable enabled folders; returns {"ran", "failed", "skipped", "disabled"} counts.
 
     "disabled" counts folders this call switched off after reaching max_failures_before_disable.
-    "cleanup_only" counts runs of empty_dirs_only folders. "recheck_seconds" (present only when
-    some folder left an empty folder inside its grace window) is how long until the earliest
-    one becomes removable.
+    "cleanup_only" counts runs of empty_dirs_only folders. "empty_recheck_seconds" (present only
+    when some folder left an empty folder inside its grace window) is how long until the earliest
+    one becomes removable. "recheck_seconds" is the earlier of that and the wait for deferred files.
     """
     from org_logging import append_history_entry, append_log_line
 
@@ -810,6 +810,9 @@ def run_enabled_folders(
             except ValueError:
                 payload = {}
             if isinstance(payload, dict):
+                grace = payload.get("empty_dirs_recheck_seconds")
+                if isinstance(grace, (int, float)):
+                    result["empty_recheck_seconds"] = min(float(grace), result.get("empty_recheck_seconds", float(grace)))
                 if payload.get("deferred_paths"):
                     result.setdefault("deferred_paths", []).extend(payload["deferred_paths"])
                 if payload.get("watch_mutations"):

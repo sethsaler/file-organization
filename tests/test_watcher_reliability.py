@@ -383,3 +383,78 @@ def test_watch_random_naming_without_skip_does_not_loop_on_own_events(tmp_path, 
                            or bool(finished_at and time.monotonic() - finished_at[0] > 0.25))
     assert len(runs) == 1
     assert runs[0]["rename_after_organize"]["files_renamed"] == 1
+
+
+def _cleanup_only_watch(tmp_path, monkeypatch, min_age):
+    root = tmp_path / "root"
+    root.mkdir()
+    cfg = config.ScheduleConfig(schedule_mode="watch", scheduler_enabled=True, watch_quiet_seconds=0.01,
+                                folders=[config.FolderJob(path=str(root), dry_run_verified=True,
+                                                          empty_dirs_only=True, empty_dir_min_age=min_age)])
+    config_path = tmp_path / "schedule.json"
+    config.save_config(config_path, cfg)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(daemon, "WATCH_EVENT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(daemon, "EMPTY_RECHECK_SLACK_SECONDS", 0.05)
+    monkeypatch.setattr(daemon, "_notify_run", lambda *args: None)
+    monitor = _fake_monitor(root)
+
+    def create(callback):
+        monitor._on_dirty = callback
+        return monitor
+
+    monkeypatch.setattr(daemon, "create_event_monitor", create)
+    return root, config_path, monitor
+
+
+def test_grace_recheck_survives_events_for_the_organizers_own_deletions(tmp_path, monkeypatch):
+    from org_organizer import Organizer
+
+    root, config_path, monitor = _cleanup_only_watch(tmp_path, monkeypatch, 1.0)
+    stale, fresh = root / "stale", root / "fresh"
+    stale.mkdir()
+    fresh.mkdir()
+    os.utime(stale, (time.time() - 60, time.time() - 60))
+    removed = []
+
+    def run(*args, **kwargs):
+        result = Organizer(root, recursive=True, strategy="flatten-root", include_hidden=True, normalize="none",
+                           collect_empty_dirs=False, dry_run=False, empty_dirs_only=True, empty_dir_min_age=1.0,
+                           changed_paths=(kwargs.get("changed_paths") or {}).get(str(root))).run()
+        removed.append(result["removed_dirs"])
+        # The deletion's own event reaches the daemon before its receipt does.
+        for changed, identity in result["watch_mutations"].items():
+            monitor._dispatch(changed, is_directory=True)
+        summary = {"ran": 1, "failed": 0, "watch_mutations": result["watch_mutations"]}
+        if result["empty_dirs_recheck_seconds"] is not None:
+            summary["recheck_seconds"] = summary["empty_recheck_seconds"] = result["empty_dirs_recheck_seconds"]
+        return summary
+
+    monkeypatch.setattr(daemon, "run_enabled_folders", run)
+    deadline = time.monotonic() + 5
+    daemon._run_watch_loop(config_path, force=False, max_parallel=1,
+                           should_stop=lambda: time.monotonic() > deadline or not fresh.exists())
+    assert removed == [["stale"], ["fresh"]]
+
+
+def test_delta_run_does_not_postpone_an_earlier_grace_recheck(tmp_path, monkeypatch):
+    root, config_path, monitor = _cleanup_only_watch(tmp_path, monkeypatch, 30.0)
+    path = str(root)
+    later = str(root / "later")
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(kwargs.get("changed_paths"))
+        if len(calls) == 1:
+            # A second folder appears while the first one's window is still open.
+            monitor._dispatch(later, is_directory=True)
+            return {"ran": 1, "failed": 0, "recheck_seconds": 0.2, "empty_recheck_seconds": 0.2}
+        if len(calls) == 2:
+            return {"ran": 1, "failed": 0, "recheck_seconds": 30.0, "empty_recheck_seconds": 30.0}
+        return {"ran": 1, "failed": 0}
+
+    monkeypatch.setattr(daemon, "run_enabled_folders", run)
+    deadline = time.monotonic() + 3
+    daemon._run_watch_loop(config_path, force=False, max_parallel=1,
+                           should_stop=lambda: time.monotonic() > deadline or len(calls) > 2)
+    assert calls == [None, {path: {later}}, None]

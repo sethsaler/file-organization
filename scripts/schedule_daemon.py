@@ -342,6 +342,10 @@ def _run_watch_loop(
     incremental_batches: dict = {}
     primed: dict = {}
     retry_paths: dict = {}
+    # path -> wall-clock time at which its earliest protected empty folder becomes removable.
+    # Kept apart from dirty_since, whose entry any later event replaces and whose run is
+    # skipped when that event was the organizer's own deletion.
+    grace_due: dict = {}
     config_stamp = None
     settings_signatures = {}
     last_reload = 0.0
@@ -497,6 +501,14 @@ def _run_watch_loop(
                     # event may arrive for it: come back once it becomes removable.
                     due_at = time.monotonic() + recheck + EMPTY_RECHECK_SLACK_SECONDS - cfg.watch_quiet_seconds
                     dirty_since[path] = min(dirty_since.get(path, due_at), due_at)
+                grace = summary.get("empty_recheck_seconds") if summary else None
+                if grace is not None:
+                    # A whole-tree run names the earliest window in the folder. A delta run
+                    # only saw the changed folders, so it may shorten the wait, never extend it.
+                    grace_at = time.time() + grace + EMPTY_RECHECK_SLACK_SECONDS
+                    grace_due[path] = min(grace_due.get(path, grace_at), grace_at) if batch else grace_at
+                elif succeeded and not batch:
+                    grace_due.pop(path, None)
                 disabled_job = None
                 if sub_cfg is not None:
                     for job in sub_cfg.folders:
@@ -515,7 +527,7 @@ def _run_watch_loop(
                         last_summary=summary,
                     )
                 else:
-                    status.update_folder(path, "waiting" if path in dirty_since else "idle",
+                    status.update_folder(path, "waiting" if path in dirty_since or path in grace_due else "idle",
                                          error="", last_summary=summary or {})
 
     full_scan_interval = WATCH_SAFETY_SCAN_SECONDS if use_events else WATCH_FULL_SCAN_SECONDS
@@ -565,6 +577,8 @@ def _run_watch_loop(
                     for removed in set(primed) - enabled_paths:
                         primed.pop(removed, None)
                         reconciled.pop(removed, None)
+                    for removed in set(grace_due) - enabled_paths:
+                        grace_due.pop(removed, None)
                     for job in cfg.folders:
                         if not job.enabled:
                             continue
@@ -617,6 +631,17 @@ def _run_watch_loop(
                             status.update_folder(path, "dirty", quiet_seconds=cfg.watch_quiet_seconds)
                             continue
 
+                        grace_at = grace_due.get(path)
+                        if grace_at is not None and time.time() >= grace_at:
+                            # An empty folder outlived its grace window. No event announces
+                            # that, and only a whole-tree pass finds a folder nothing named:
+                            # run one now, or once events that are still settling have.
+                            del grace_due[path]
+                            full_required.add(path)
+                            pending = dirty_since.get(path)
+                            if pending is None or pending > now:  # idle, or only a later timer
+                                dirty_since[path] = now - cfg.watch_quiet_seconds
+
                         started = dirty_since.get(path)
                         if started is not None and now - started >= cfg.watch_quiet_seconds:
                             del dirty_since[path]
@@ -626,7 +651,7 @@ def _run_watch_loop(
                             if retry and path not in full_required:
                                 changes = set(changes or ()) | retry
                             if changes == set() and path not in full_required:
-                                status.update_folder(path, "idle")
+                                status.update_folder(path, "waiting" if path in grace_due else "idle")
                                 continue
                             due_paths.add(path)
                             in_flight.add(path)
