@@ -150,3 +150,38 @@ def test_worker_threads_never_probe(monkeypatch):
     assert seen == [False]
     assert watch.calls == []
     assert restarts == []
+
+
+def _write_current(root, python):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "current.json").write_text(json.dumps({"python": str(python)}))
+
+
+def test_symlinked_runtime_is_selected(tmp_path, monkeypatch):
+    # A symlinked venv's bin/python resolves outside the runtime root; it is
+    # still the managed runtime and must not be rejected by the escape guard.
+    root = tmp_path / "runtime"
+    monkeypatch.setenv("FILE_ORG_RUNTIME_HOME", str(root))
+    python = root / "python-3x-abc/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    _write_current(root, python)
+    monkeypatch.setattr(runtime, "_probe", lambda path: {"watchdog": "test"})
+    assert runtime.managed_python() == python
+
+
+def test_runtime_outside_the_root_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "runtime"
+    monkeypatch.setenv("FILE_ORG_RUNTIME_HOME", str(root))
+    outside = tmp_path / "elsewhere/bin/python"
+    outside.parent.mkdir(parents=True)
+    outside.symlink_to(sys.executable)
+    _write_current(root, outside)
+    monkeypatch.setattr(runtime, "_probe", lambda path: {"watchdog": "test"})
+    assert runtime.managed_python() is None
+    # A symlinked bin directory that leads out of the root is rejected too.
+    linked = root / "python-3x-def"
+    linked.mkdir()
+    (linked / "bin").symlink_to(outside.parent)
+    _write_current(root, linked / "bin/python")
+    assert runtime.managed_python() is None

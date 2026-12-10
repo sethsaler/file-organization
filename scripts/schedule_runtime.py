@@ -48,7 +48,9 @@ def managed_python(*, verify: bool = True) -> Path | None:
         record = json.loads((runtime_root() / "current.json").read_text(encoding="utf-8"))
         executable = Path(record["python"])
         # Do not execute a path that escaped the explicitly managed directory.
-        executable.resolve().relative_to(runtime_root().resolve())
+        # Resolve the bin directory, not the interpreter: a symlinked venv's
+        # bin/python points at the base interpreter outside the runtime root.
+        (executable.parent.resolve() / executable.name).relative_to(runtime_root().resolve())
         if executable.is_file() and (not verify or _probe(executable)):
             return executable
     except (OSError, ValueError, KeyError, TypeError):
