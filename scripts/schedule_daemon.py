@@ -46,7 +46,12 @@ from schedule_config import (
     watch_signature_fast,
 )
 from schedule_watch import create_event_monitor, readiness_deferred, is_partial_download
-from schedule_runtime import runtime_health, activate_managed_runtime
+from schedule_runtime import (
+    InterpreterWatch,
+    activate_managed_runtime,
+    restart_daemon,
+    runtime_health,
+)
 
 WATCH_CONFIG_RELOAD_SECONDS = 30.0
 
@@ -246,12 +251,32 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
 
+    # A package-manager upgrade can delete the Python build this long-running
+    # process executes; organizer subprocesses started with it then fail and
+    # would switch folders off. Finish in-flight work and restart onto the
+    # replacement instead. Only the main thread probes; workers read the flag.
+    interpreter = InterpreterWatch(log=print)
+    restart = False
+
+    def stopping() -> bool:
+        nonlocal restart
+        if (not restart and not stop and threading.current_thread() is threading.main_thread()
+                and interpreter.restart_needed()):
+            restart = True
+        return stop or restart
+
+    _foreground_loop(args, config_path, stopping)
+    if restart and not stop:
+        restart_daemon()
+
+
+def _foreground_loop(args: argparse.Namespace, config_path: Path, stopping) -> None:
     first = True
-    while not stop:
+    while not stopping():
         cfg = load_config(config_path)
 
         if args.interval_override is None and normalize_schedule_mode(cfg.schedule_mode) == SCHEDULE_MODE_WATCH:
-            _run_watch_loop(config_path, force=args.force, max_parallel=args.max_parallel, should_stop=lambda: stop)
+            _run_watch_loop(config_path, force=args.force, max_parallel=args.max_parallel, should_stop=stopping)
             return
         if args.interval_override is not None:
             wait_sec = max(60.0, float(max(1, min(10080, int(args.interval_override))) * 60))
@@ -262,7 +287,7 @@ def main() -> None:
             first = False
             remaining = wait_sec
             while remaining > 0:
-                if stop:
+                if stopping():
                     return
                 step = min(remaining, 1.0)
                 time.sleep(step)
@@ -288,7 +313,7 @@ def main() -> None:
             wait_sec = wait_seconds_after_run(cfg)
         remaining = wait_sec
         while remaining > 0:
-            if stop:
+            if stopping():
                 return
             step = min(remaining, 1.0)
             time.sleep(step)

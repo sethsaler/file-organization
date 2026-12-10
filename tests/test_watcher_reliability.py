@@ -192,9 +192,12 @@ def test_startup_reconciles_then_delta_avoids_post_run_scan(tmp_path, monkeypatc
 def test_runtime_install_selects_only_validated_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("FILE_ORG_RUNTIME_HOME", str(tmp_path / "runtime"))
 
+    monkeypatch.setattr(runtime, "_version_pinned_base", lambda: True)
+
     class Builder:
         def __init__(self, **kwargs):
-            assert kwargs["symlinks"] is False
+            # Symlinked to a minor-pinned base so patch upgrades cannot strand it.
+            assert kwargs["symlinks"] is True
 
         def create(self, destination):
             (destination / "bin").mkdir(parents=True)
@@ -222,6 +225,7 @@ def test_managed_runtime_reexec_preserves_daemon_arguments(tmp_path, monkeypatch
     runtime.activate_managed_runtime()
     assert calls[0][1] == [str(managed), "schedule_daemon.py", "--foreground"]
     assert calls[0][2]["FILE_ORG_RUNTIME_ACTIVE"] == "1"
+    assert calls[0][2]["FILE_ORG_LAUNCH_PYTHON"] == runtime.sys.executable
 
 
 def test_refresh_preserves_permission_bearing_wrapper(tmp_path, monkeypatch):
